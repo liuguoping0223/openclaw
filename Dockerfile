@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# # syntax=docker/dockerfile:1.7
 
 # Opt-in extension dependencies at build time (space-separated directory names).
 # Example: docker build --build-arg OPENCLAW_EXTENSIONS="diagnostics-otel matrix" .
@@ -15,9 +15,9 @@
 ARG OPENCLAW_EXTENSIONS=""
 ARG OPENCLAW_VARIANT=default
 ARG OPENCLAW_DOCKER_APT_UPGRADE=1
-ARG OPENCLAW_NODE_BOOKWORM_IMAGE="node:24-bookworm@sha256:3a09aa6354567619221ef6c45a5051b671f953f0a1924d1f819ffb236e520e6b"
+ARG OPENCLAW_NODE_BOOKWORM_IMAGE="swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/node:24-bookworm"
 ARG OPENCLAW_NODE_BOOKWORM_DIGEST="sha256:3a09aa6354567619221ef6c45a5051b671f953f0a1924d1f819ffb236e520e6b"
-ARG OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE="node:24-bookworm-slim@sha256:e8e2e91b1378f83c5b2dd15f0247f34110e2fe895f6ca7719dbb780f929368eb"
+ARG OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE="swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/node:24-bookworm-slim"
 ARG OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST="sha256:e8e2e91b1378f83c5b2dd15f0247f34110e2fe895f6ca7719dbb780f929368eb"
 
 # Base images are pinned to SHA256 digests for reproducible builds.
@@ -40,34 +40,44 @@ RUN mkdir -p /out && \
 # ── Stage 2: Build ──────────────────────────────────────────────
 FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS build
 
-# Install Bun (required for build scripts). Retry the whole bootstrap flow to
-# tolerate transient 5xx failures from bun.sh/GitHub during CI image builds.
-RUN set -eux; \
-    for attempt in 1 2 3 4 5; do \
-      if curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL https://bun.sh/install | bash; then \
-        break; \
-      fi; \
-      if [ "$attempt" -eq 5 ]; then \
-        exit 1; \
-      fi; \
-      sleep $((attempt * 2)); \
-    done
+# Install Bun from pre-downloaded binary in build context (no network required).
+COPY bun-linux-x64 /root/.bun/bin/bun
+RUN chmod +x /root/.bun/bin/bun
 ENV PATH="/root/.bun/bin:${PATH}"
 
+# Use npmmirror (Taobao) so Corepack can download pnpm without hitting npmjs.org.
+ENV COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
 RUN corepack enable
+
+# Seed Corepack cache from pre-downloaded pnpm tarball (no network required).
+COPY pnpm-10.32.1.tgz /tmp/pnpm.tgz
+RUN set -e; \
+    COREPACK_CACHE="${COREPACK_HOME:-/usr/local/share/corepack}/v1"; \
+    mkdir -p "$COREPACK_CACHE"; \
+    # Extract tarball and repack as corepack expects (it stores as-is with integrity key)
+    # Use npm to install pnpm globally as a fallback, removing corepack shim first.
+    # But also seed corepack's internal format: it uses a hash-keyed directory.
+    # The easiest path: install via npm and disable corepack strict check.
+    rm -f /usr/local/bin/pnpm /usr/local/bin/pnpx && \
+    npm install -g /tmp/pnpm.tgz && \
+    rm /tmp/pnpm.tgz
+# Tell corepack not to enforce package manager version (let npm-installed pnpm win).
+ENV COREPACK_ENABLE_STRICT=0
 
 WORKDIR /app
 
+# Ensure locally installed binaries are visible to pnpm exec and all subsequent RUN steps.
+ENV PATH="/app/node_modules/.bin:${PATH}"
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY ui/package.json ./ui/package.json
 COPY patches ./patches
 
 COPY --from=ext-deps /out/ ./extensions/
 
-# Reduce OOM risk on low-memory hosts during dependency installation.
-# Docker builds on small VMs may otherwise fail with "Killed" (exit 137).
-RUN --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
-    NODE_OPTIONS=--max-old-space-size=2048 pnpm install --frozen-lockfile
+# Use pre-built node_modules from host (avoids network downloads inside container).
+# node_modules was populated on the host via: pnpm install --frozen-lockfile
+COPY node_modules ./node_modules
+COPY ui/node_modules ./ui/node_modules
 
 COPY . .
 
@@ -89,7 +99,17 @@ RUN pnpm canvas:a2ui:bundle || \
      echo "/* A2UI bundle unavailable in this build */" > src/canvas-host/a2ui/a2ui.bundle.js && \
      echo "stub" > src/canvas-host/a2ui/.bundle.hash && \
      rm -rf vendor/a2ui apps/shared/OpenClawKit/Tools/CanvasA2UI)
-RUN pnpm build:docker
+# DOCKER_BUILD=1 tells tsdown-build.mjs to call tsdown directly (not via pnpm exec)
+ENV DOCKER_BUILD=1
+RUN node scripts/tsdown-build.mjs && \
+    node scripts/runtime-postbuild.mjs && \
+    node scripts/build-stamp.mjs && \
+    node --import tsx scripts/canvas-a2ui-copy.ts && \
+    node --import tsx scripts/copy-hook-metadata.ts && \
+    node --import tsx scripts/copy-export-html-templates.ts && \
+    node --import tsx scripts/write-build-info.ts && \
+    node --import tsx scripts/write-cli-startup-metadata.ts && \
+    node --import tsx scripts/write-cli-compat.ts
 # Force pnpm for UI build (Bun may fail on ARM/Synology architectures)
 ENV OPENCLAW_PREFER_PNPM=1
 RUN pnpm ui:build
@@ -97,7 +117,8 @@ RUN pnpm ui:build
 # Prune dev dependencies and strip build-only metadata before copying
 # runtime assets into the final image.
 FROM build AS runtime-assets
-RUN CI=true pnpm prune --prod && \
+ARG CACHE_BUST=1
+RUN CI=false pnpm prune --prod && \
     find dist -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' \) -delete
 
 # ── Runtime base images ─────────────────────────────────────────
@@ -135,12 +156,10 @@ WORKDIR /app
 # keeping the default runtime image behavior unchanged.
 RUN --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
-    apt-get update && \
-    if [ "${OPENCLAW_DOCKER_APT_UPGRADE}" != "0" ]; then \
-      DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends; \
-    fi && \
+    apt-get update -qq 2>/dev/null || true; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      procps hostname curl git lsof openssl
+      procps hostname curl git lsof openssl 2>/dev/null || \
+    echo "apt install skipped (packages likely pre-installed in bookworm base image)"
 
 RUN chown node:node /app
 
@@ -160,6 +179,7 @@ ENV OPENCLAW_BUNDLED_PLUGINS_DIR=/app/extensions
 # Use a shared Corepack home so the non-root `node` user does not need a
 # first-run network fetch when invoking pnpm.
 ENV COREPACK_HOME=/usr/local/share/corepack
+ENV COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
 RUN install -d -m 0755 "$COREPACK_HOME" && \
     corepack enable && \
     for attempt in 1 2 3 4 5; do \

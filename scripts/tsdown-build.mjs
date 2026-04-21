@@ -57,9 +57,17 @@ function findFatalUnresolvedImport(lines) {
   return null;
 }
 
+// Use tsdown directly when running inside Docker build (pnpm installed via npm-global
+// doesn't resolve workspace .bin through "pnpm exec").
+// tsdown is available on PATH via node_modules/.bin (ENV PATH set in Dockerfile).
+const tsdownCmd = process.env.DOCKER_BUILD === "1" ? "tsdown" : "pnpm";
+const tsdownArgs =
+  process.env.DOCKER_BUILD === "1"
+    ? ["--config-loader", "unrun", "--logLevel", logLevel, ...extraArgs]
+    : ["exec", "tsdown", "--config-loader", "unrun", "--logLevel", logLevel, ...extraArgs];
 const result = spawnSync(
-  "pnpm",
-  ["exec", "tsdown", "--config-loader", "unrun", "--logLevel", logLevel, ...extraArgs],
+  tsdownCmd,
+  tsdownArgs,
   {
     encoding: "utf8",
     stdio: "pipe",

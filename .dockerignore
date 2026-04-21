@@ -21,8 +21,9 @@
 *.mov
 *.wav
 *.mp3
-node_modules
-**/node_modules
+# node_modules intentionally NOT excluded - pre-built on host and copied in
+# node_modules
+# **/node_modules
 .pnpm-store
 **/.pnpm-store
 .turbo
@@ -39,10 +40,12 @@ tmp
 
 # build artifacts
 dist
-**/dist
+# **/dist excluded - but node_modules packages need their dist/ dirs
+# Only exclude top-level and source-level dist, not node_modules/package/dist
 apps/macos/.build
 apps/ios/build
 **/*.trace
+!node_modules/**/dist
 
 # large app trees not needed for CLI build
 apps/
